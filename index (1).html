@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Booper</title>
+<meta name="description" content="I see your point and I raise you a boop.">
+<meta property="og:title" content="Booper">
+<meta property="og:description" content="I see your point and I raise you a boop.">
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{height:100%;margin:0}
+body{background:#fff;color:#111;font:15px/1.4 -apple-system,BlinkMacSystemFont,"Helvetica Neue",Helvetica,Arial,sans-serif;overflow:hidden;-webkit-tap-highlight-color:transparent}
+#stage{position:fixed;inset:0;touch-action:manipulation;overflow:hidden}
+#stage img{position:absolute;display:block;max-width:none;user-select:none;-webkit-user-drag:none}
+#loading{position:fixed;inset:0;display:grid;place-content:center;padding:24px;font-size:17px;color:#111;pointer-events:none}
+#empty{position:fixed;inset:0;display:grid;place-content:center;text-align:center;padding:24px}
+#empty h1{font-size:28px;margin:0 0 8px}
+#empty a{color:#111}
+
+/* setup mode */
+#setup{position:fixed;inset:0;display:grid;grid-template-rows:auto 1fr auto;background:#fff}
+#setup header,#setup footer{padding:12px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;border-bottom:1px solid #ddd}
+#setup footer{border-top:1px solid #ddd;border-bottom:0}
+#setup h1{font-size:18px;margin:0 12px 0 0}
+#setup .wrap{position:relative;overflow:hidden;background:#f3f3f3;display:grid;place-items:center}
+#setup .wrap img{max-width:100%;max-height:100%;cursor:crosshair;display:block}
+#setup .dot{position:absolute;width:22px;height:22px;margin:-11px 0 0 -11px;border:3px solid #ff2d6f;border-radius:50%;pointer-events:none;box-shadow:0 0 0 2px #fff}
+#setup button,#setup label.btn{font:inherit;padding:8px 14px;border:1px solid #111;background:#fff;color:#111;cursor:pointer;border-radius:4px}
+#setup button.primary{background:#111;color:#fff}
+#setup button:disabled{opacity:.4;cursor:default}
+#setup .drop{padding:40px 24px;text-align:center;max-width:520px}
+#setup .drop.over{outline:3px dashed #111}
+#setup small{color:#666}
+</style>
+</head>
+<body>
+<div id="stage" aria-label="A cat. Boop its nose."></div>
+<div id="loading">Finding a cat to boop…</div>
+<div id="empty" hidden>
+  <div><h1>No cats yet</h1><p>Mark some noses in <a href="?setup">setup</a>, then add <code>cats.json</code> and your photos to the repo.</p></div>
+</div>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  if (new URLSearchParams(location.search).has('setup')) return setup();
+
+  const stage = $('stage'), msg = $('loading');
+  const STILL = 250;   // pointer must rest this long (ms) before we look for a cat
+  const WAIT = 900;    // "Finding a cat to boop…" shows at least this long
+  let cats = [], recent = [], timer = null, token = 0, px = -1, py = -1, ac = null, showing = false;
+
+  fetch('cats.json', {cache: 'no-cache'})
+    .then(r => r.ok ? r.json() : []).catch(() => [])
+    .then(list => {
+      list = (Array.isArray(list) ? list : []).filter(c => c && c.file && isFinite(c.x) && isFinite(c.y));
+      if (!list.length) { msg.hidden = true; $('empty').hidden = false; return; }
+      // load every photo up front, so a cat can be matched to any spot instantly
+      return Promise.all(list.map(c => new Promise(res => {
+        const im = new Image();
+        im.onload = () => res({...c, img: im});
+        im.onerror = () => res(null);
+        im.src = encodeURI(c.file);
+      }))).then(loaded => {
+        cats = loaded.filter(Boolean);
+        if (!cats.length) { msg.hidden = true; $('empty').hidden = false; return; }
+        idle();
+      });
+    });
+
+  function idle() { stage.innerHTML = ''; showing = false; msg.textContent = 'Hold your pointer still.'; msg.hidden = false; }
+
+  // where a photo must sit so its nose lands on (x, y), still filling the screen
+  function fit(c, x, y, zoom) {
+    const W = innerWidth, H = innerHeight, iw = c.img.naturalWidth, ih = c.img.naturalHeight;
+    const s = Math.max(W / iw, H / ih) * zoom, w = iw * s, h = ih * s;
+    const left = clamp(x - c.x * w, W - w, 0), top = clamp(y - c.y * h, H - h, 0);
+    const nx = left + c.x * w, ny = top + c.y * h;
+    // rough box for the cat's face around its nose; penalise crops that cut it off
+    const R = .2 * Math.min(w, h);
+    const fx0 = nx - 1.3 * R, fx1 = nx + 1.3 * R, fy0 = ny - 1.7 * R, fy1 = ny + .6 * R;
+    const seen = Math.max(0, Math.min(fx1, W) - Math.max(fx0, 0)) * Math.max(0, Math.min(fy1, H) - Math.max(fy0, 0));
+    const face = seen / ((fx1 - fx0) * (fy1 - fy0));
+    // and faces blown up far past the screen size (soft, too close)
+    const big = Math.max(0, 2.6 * R / Math.min(W, H) - .9);
+    return {c, left, top, w, h, dist: Math.hypot(nx - x, ny - y), pen: (1 - face) * 500 + big * 300 + (zoom - 1) * 60};
+  }
+  const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
+
+  function pick(x, y) {
+    const opts = [];
+    for (const c of cats) for (const z of [1, 1.2, 1.45, 1.75]) opts.push(fit(c, x, y, z));
+    // first rule: the nose must land on the pointer (or as close as any cat can get)
+    const best = Math.min(...opts.map(o => o.dist));
+    // then, among those, show the most of the cat's face
+    const good = opts.filter(o => o.dist <= Math.max(6, best + 4)).sort((a, b) => a.pen - b.pen);
+    const top = good[0].pen;
+    good.splice(good.findIndex(o => o.pen > top + 80) >>> 0);
+    const fresh = good.filter(o => !recent.includes(o.c.file));
+    const pool = fresh.length ? fresh : good;
+    const seen = new Set(), uniq = pool.filter(o => !seen.has(o.c.file) && seen.add(o.c.file));
+    return uniq[Math.floor(Math.random() * Math.min(uniq.length, 4))];
+  }
+
+  function find() {
+    const my = ++token, x = px, y = py, started = Date.now();
+    msg.textContent = 'Finding a cat to boop…';
+    msg.hidden = false;
+    const o = pick(x, y);
+    setTimeout(() => {
+      if (my !== token) return;
+      const im = o.c.img.cloneNode();
+      im.alt = 'A cat';
+      Object.assign(im.style, {left: o.left + 'px', top: o.top + 'px', width: o.w + 'px', height: o.h + 'px'});
+      stage.innerHTML = '';
+      stage.appendChild(im);
+      msg.hidden = true;
+      showing = true;
+      recent = [o.c.file, ...recent.filter(f => f !== o.c.file)].slice(0, Math.min(8, cats.length - 1));
+      sound();
+    }, Math.max(0, WAIT - (Date.now() - started)));
+  }
+
+  function moved(x, y) {
+    if (!cats.length) return;
+    if (Math.hypot(x - px, y - py) < 3) return;
+    px = x; py = y;
+    token++;
+    clearTimeout(timer);
+    if (showing || !msg.hidden) idle();
+    timer = setTimeout(find, STILL);
+  }
+
+  addEventListener('mousemove', e => moved(e.clientX, e.clientY));
+  // touch: wherever you tap is where the nose goes
+  addEventListener('pointerdown', e => { if (e.pointerType !== 'mouse') { px = py = -99; moved(e.clientX, e.clientY); } });
+  addEventListener('resize', () => { if (showing) idle(); });
+
+  function sound() {
+    try {
+      ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+      const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+      o.type = 'sine';
+      o.frequency.setValueAtTime(880, t);
+      o.frequency.exponentialRampToValueAtTime(420, t + .12);
+      g.gain.setValueAtTime(.0001, t);
+      g.gain.exponentialRampToValueAtTime(.25, t + .01);
+      g.gain.exponentialRampToValueAtTime(.0001, t + .18);
+      o.connect(g).connect(ac.destination);
+      o.start(t); o.stop(t + .2);
+    } catch (e) {}
+  }
+
+  // ---------- setup: click each cat's nose, download cats.json ----------
+  function setup() {
+    $('stage').remove(); $('empty').remove(); $('loading').remove();
+    document.body.style.overflow = 'hidden';
+    const el = document.createElement('div');
+    el.id = 'setup';
+    el.innerHTML = `
+      <header><h1>Booper setup</h1><span id="prog"></span></header>
+      <div class="wrap" id="wrap">
+        <div class="drop" id="drop">
+          <p><b>Drop your cat photos here</b> (JPG or PNG), or</p>
+          <p><label class="btn">Choose photos<input id="pick" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden></label></p>
+          <p><small>Photos stay on your computer. Then click each cat's nose.</small></p>
+        </div>
+      </div>
+      <footer>
+        <button id="back" disabled>Back</button>
+        <button id="skip" disabled>Skip photo</button>
+        <span style="flex:1"></span>
+        <small id="tip">Click the tip of the nose.</small>
+        <button id="dl" class="primary" disabled>Download cats.json</button>
+      </footer>`;
+    document.body.appendChild(el);
+
+    let files = [], i = 0, marks = {}, url = null, existing = [];
+    const wrap = $('wrap'), drop = $('drop');
+    const key = c => c.file.replace(/^cats\//, '');
+    fetch('cats.json', {cache: 'no-cache'}).then(r => r.ok ? r.json() : []).catch(() => [])
+      .then(list => { existing = Array.isArray(list) ? list.filter(c => c && c.file) : []; if (!files.length) status(); });
+    function status() {
+      $('prog').textContent = existing.length ? `${existing.length} cats already on the site. New ones get added to them.` : '';
+    }
+
+    function load(list) {
+      files = [...list].filter(f => /^image\/(jpeg|png|webp)$/.test(f.type))
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, {numeric: true}));
+      if (!files.length) { $('tip').textContent = 'Those weren’t JPG, PNG or WebP files. iPhone HEIC photos need converting to JPG first.'; return; }
+      i = 0; show();
+    }
+    $('pick').onchange = e => load(e.target.files);
+    wrap.addEventListener('dragover', e => { e.preventDefault(); drop && drop.classList.add('over'); });
+    wrap.addEventListener('dragleave', () => drop && drop.classList.remove('over'));
+    wrap.addEventListener('drop', e => { e.preventDefault(); load(e.dataTransfer.files); });
+
+    function show() {
+      if (url) URL.revokeObjectURL(url);
+      const done = Object.keys(marks).length;
+      $('prog').textContent = `Photo ${Math.min(i + 1, files.length)} of ${files.length}, ${done} noses marked` + (existing.length ? ` (plus ${existing.length} already on the site)` : '');
+      $('back').disabled = i === 0;
+      $('skip').disabled = i >= files.length;
+      $('dl').disabled = !done;
+      if (i >= files.length) {
+        wrap.innerHTML = `<div class="drop"><p><b>All done: ${done} noses marked.</b></p><p>Download <code>cats.json</code>${existing.length ? ` (it keeps the ${existing.length} cats already on the site)` : ''}, then upload it with your new photos (in a folder called <code>cats</code>) to the repo.</p></div>`;
+        return;
+      }
+      const f = files[i];
+      url = URL.createObjectURL(f);
+      wrap.innerHTML = `<div style="position:relative;max-width:100%;max-height:100%;display:inline-block"><img id="ph" src="${url}" alt=""></div>`;
+      const ph = $('ph');
+      ph.style.maxHeight = (wrap.clientHeight - 16) + 'px';
+      ph.onload = () => drawDot();
+      ph.onclick = e => {
+        const r = ph.getBoundingClientRect();
+        marks[f.name] = {file: 'cats/' + f.name, x: +((e.clientX - r.left) / r.width).toFixed(4), y: +((e.clientY - r.top) / r.height).toFixed(4)};
+        drawDot();
+        setTimeout(() => { i++; show(); }, 250);
+      };
+    }
+    function drawDot() {
+      const ph = $('ph'), m = files[i] && marks[files[i].name];
+      ph.parentNode.querySelectorAll('.dot').forEach(d => d.remove());
+      if (!m) return;
+      const d = document.createElement('div');
+      d.className = 'dot';
+      d.style.left = (m.x * 100) + '%'; d.style.top = (m.y * 100) + '%';
+      ph.parentNode.appendChild(d);
+    }
+    $('back').onclick = () => { if (i > 0) { i--; show(); } };
+    $('skip').onclick = () => { if (files[i]) delete marks[files[i].name]; i++; show(); };
+    $('dl').onclick = () => {
+      const fresh = files.map(f => marks[f.name]).filter(Boolean);
+      const names = new Set(fresh.map(key));
+      const list = existing.filter(c => !names.has(key(c))).concat(fresh);
+      const blob = new Blob([JSON.stringify(list, null, 1) + '\n'], {type: 'application/json'});
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob); a.download = 'cats.json';
+      document.body.appendChild(a); a.click(); a.remove();
+    };
+  }
+})();
+</script>
+</body>
+</html>
